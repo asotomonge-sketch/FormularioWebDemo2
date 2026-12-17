@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow">
+  <title>Formulario de atención</title>
+  <style>
+    :root { --bg: #ffffff; --fg: #1f2937; --muted: #6b7280; --accent: #e30613; }
+    @media (prefers-color-scheme: dark) { :root { --bg: #111827; --fg: #f3f4f6; --muted: #9ca3af; } }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+    .wrap { min-height: 100%; display: flex; flex-direction: column; align-items: center;
+      justify-content: center; text-align: center; padding: 24px 16px; box-sizing: border-box; }
+    .spinner { width: 36px; height: 36px; border: 4px solid #e5e7eb; border-top-color: var(--accent);
+      border-radius: 50%; animation: spin 0.9s linear infinite; margin-bottom: 16px; }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    p { margin: 4px 0; } .muted { color: var(--muted); font-size: 14px; }
+    button, .btn { margin-top: 16px; padding: 12px 20px; border: 0; border-radius: 8px;
+      background: var(--accent); color: #fff; font-size: 16px; display: none; text-decoration: none; }
+    .btn.wa { background: #25d366; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="spinner" id="spinner"></div>
+    <p id="status">Abriendo el formulario…</p>
+    <p class="muted" id="hint">Esto toma solo unos segundos.</p>
+    <button id="retry" type="button">Abrir formulario</button>
+    <a id="back" class="btn wa" href="#">Volver a WhatsApp</a>
+  </div>
+
+  <script>
+    // ============ CONFIGURACIÓN (copiar desde Admin > Mensajería > Implementaciones de Messenger) ============
+    var GENESYS_SCRIPT_URL = 'https://apps.mypurecloud.com/genesys-bootstrap/genesys.min.js'; // depende de la región
+    var GENESYS_ENVIRONMENT = 'prod';                                                       // ej. 'prod-sae1' para São Paulo
+    var GENESYS_DEPLOYMENT_ID = 'b4c34b4b-bfbf-4f2a-87cc-331da710a20f';
+
+    // Parámetros de la URL que se aceptan y con qué nombre llegan a Architect (Get Participant Data).
+    // Solo se copian estos; cualquier otro parámetro se ignora.
+    var PARAMS = { c: 'waConversationId', n: 'nombre', m: 'motivo', o: 'origen' };
+
+    // Número de WhatsApp de la empresa (solo dígitos, con código de país) para volver al chat al terminar.
+    // Vacío: se intenta cerrar la pestaña y, si el navegador no lo permite, se indica volver a WhatsApp.
+    var WHATSAPP_NUMERO = '5491176409432';
+    var SEGUNDOS_PARA_VOLVER = 4;
+    // ==========================================================================================================
+
+    var attrs = { origen: 'whatsapp' };
+    var query = new URLSearchParams(window.location.search);
+    // Link nuevo desde WhatsApp: hay que empezar una conversación nueva, no retomar la anterior.
+    var linkNuevo = !!window.location.search;
+    Object.keys(PARAMS).forEach(function (key) {
+      var value = query.get(key);
+      if (value) attrs[PARAMS[key]] = value.slice(0, 200);
+    });
+    // Saca los parámetros de la barra de direcciones/historial una vez leídos.
+    if (window.location.search) {
+      history.replaceState(null, '', window.location.pathname);
+    }
+
+    (function (g, e, n, es, ys) {
+      g['_genesysJs'] = e;
+      g[e] = g[e] || function () { (g[e].q = g[e].q || []).push(arguments); };
+      g[e].t = 1 * new Date();
+      g[e].c = es;
+      ys = document.createElement('script'); ys.async = 1; ys.src = n; ys.charset = 'utf-8';
+      ys.onerror = showError;
+      document.head.appendChild(ys);
+    })(window, 'Genesys', GENESYS_SCRIPT_URL, {
+      environment: GENESYS_ENVIRONMENT,
+      deploymentId: GENESYS_DEPLOYMENT_ID
+    });
+
+    // Los atributos tienen que estar cargados ANTES de que arranque la conversación.
+    Genesys('command', 'Database.set', { messaging: { customAttributes: attrs } });
+
+    var messengerReady = false;
+    Genesys('subscribe', 'Messenger.ready', function () {
+      messengerReady = true;
+      if (!linkNuevo) { openMessenger(); return; }
+      // Borra la conversación guardada, recarga los atributos y abre. Genesys no siempre responde a
+      // clearConversation (por ejemplo si no había conversación), así que se abre igual a los 1,5 s.
+      var abierto = false;
+      var seguir = function () {
+        if (abierto) return;
+        abierto = true;
+        Genesys('command', 'Database.set', { messaging: { customAttributes: attrs } });
+        openMessenger();
+      };
+      Genesys('subscribe', 'MessagingService.conversationCleared', seguir);
+      Genesys('command', 'MessagingService.clearConversation', {}, seguir, seguir);
+      setTimeout(seguir, 1500);
+    });
+
+    function openMessenger() {
+      Genesys('command', 'Messenger.open', {},
+        function () {
+          document.getElementById('spinner').style.display = 'none';
+          document.getElementById('status').textContent = 'Formulario abierto.';
+          document.getElementById('hint').textContent = 'Si lo cerraste, tocá el botón para volver a abrirlo.';
+          document.getElementById('retry').style.display = 'inline-block';
+        },
+        function () { /* ya estaba abierto */ }
+      );
+    }
+
+    // Cuando el flujo de Architect desconecta la conversación (formulario terminado): cerrar el webchat,
+    // limpiar la sesión para que el próximo link empiece de cero y volver a WhatsApp.
+    var finished = false;
+    Genesys('subscribe', 'MessagingService.conversationDisconnected', function () {
+      if (finished) return;
+      finished = true;
+      setTimeout(function () {
+        Genesys('command', 'Messenger.close', {}, function () {}, function () {});
+        Genesys('command', 'MessagingService.clearConversation', {}, function () {}, function () {});
+        showFinished();
+      }, 2500); // deja leer el último mensaje del bot
+    });
+
+    function showFinished() {
+      document.getElementById('spinner').style.display = 'none';
+      document.getElementById('retry').style.display = 'none';
+      document.getElementById('status').textContent = '✅ ¡Listo! Recibimos tu solicitud.';
+      var back = document.getElementById('back');
+      if (WHATSAPP_NUMERO) {
+        back.href = 'https://wa.me/' + WHATSAPP_NUMERO;
+        back.style.display = 'inline-block';
+        document.getElementById('hint').textContent = 'Te llevamos de vuelta a WhatsApp…';
+        setTimeout(function () { window.location.href = back.href; }, SEGUNDOS_PARA_VOLVER * 1000);
+      } else {
+        document.getElementById('hint').textContent = 'Ya podés cerrar esta ventana y volver a WhatsApp.';
+        setTimeout(function () { window.close(); }, SEGUNDOS_PARA_VOLVER * 1000);
+      }
+    }
+
+    function showError() {
+      document.getElementById('spinner').style.display = 'none';
+      document.getElementById('status').textContent = 'No pudimos abrir el formulario.';
+      document.getElementById('hint').textContent = 'Volvé a WhatsApp y escribinos de nuevo.';
+    }
+
+    document.getElementById('retry').addEventListener('click', openMessenger);
+    setTimeout(function () { if (!messengerReady) showError(); }, 15000);
+  </script>
+</body>
+</html>
